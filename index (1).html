@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Visor VR box</title>
+<style>
+body{margin:0;background:#000;color:#fff;font:15px system-ui,sans-serif}
+#ojos{position:fixed;inset:0;display:flex}
+#ojos div{flex:1;min-width:0;overflow:hidden}
+video{width:100%;height:100%;object-fit:contain}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+details{position:fixed;top:8px;left:12px;z-index:1;background:#000c;padding:8px 12px;border-radius:8px;width:min(320px,85vw);max-height:90vh;overflow:auto}
+label{display:block;margin:8px 0}
+input[type=range],select{width:100%}
+button{padding:10px 16px;font:600 1rem system-ui}
+</style>
+</head>
+<body>
+<div id="ojos"><div><video id="a" playsinline muted></video></div><div><video id="b" playsinline muted></video></div></div>
+<canvas id="c"></canvas>
+<details id="menu" open>
+  <summary>Menú</summary>
+  <button id="ir">Encender cámara</button>
+  <label>Cámara <select id="lente"></select></label>
+  <label>Zoom <span id="zv">100%</span><input type="range" id="zoom" min="40" max="200" value="100"></label>
+  <label><input type="checkbox" id="rastreo" checked> Rastreo de manos</label>
+  <label>Modelo <select id="modelo">
+    <option value="">Ninguno</option>
+    <option value="capsulas" selected>Mano 3D</option>
+    <option value="gltf1">modelo 3d - 1</option>
+  </select></label>
+  <label><input type="checkbox" id="lineas"> Líneas</label>
+  <label><input type="checkbox" id="puntos"> Puntos</label>
+  <p id="estado" role="status"></p>
+</details>
+<script>
+const $ = id => document.getElementById(id);
+const a = $('a'), b = $('b'), c = $('c'), g = c.getContext('2d');
+let stream, manos, cargando = false, vistas = [], ultimo = 0;
+const huesos = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+
+async function abrir(id) {
+  stream?.getTracks().forEach(t => t.stop());
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: {
+      ...(id ? { deviceId: { exact: id } } : { facingMode: 'environment' }),
+      width: { ideal: 1440 }, height: { ideal: 1080 } } });
+    for (const v of [a, b]) { v.srcObject = stream; await v.play(); }
+  } catch (e) {
+    $('estado').textContent = 'No se pudo abrir la cámara (' + e.name + ').';
+    return false;
+  }
+  return true;
+}
+
+$('ir').onclick = async () => {
+  if (!await abrir()) return;
+  $('ir').hidden = true;
+  const actual = stream.getVideoTracks()[0].getSettings().deviceId;
+  const lista = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  $('lente').replaceChildren(...lista.map((d, i) => new Option(d.label || 'Cámara ' + (i + 1), d.deviceId, false, d.deviceId === actual)));
+  try { await document.documentElement.requestFullscreen(); await screen.orientation.lock('landscape'); } catch {}
+  try { await navigator.wakeLock.request('screen'); } catch {}
+  cargarManos();
+};
+$('lente').onchange = () => abrir($('lente').value);
+
+$('zoom').oninput = () => {
+  $('zv').textContent = $('zoom').value + '%';
+  a.style.transform = b.style.transform = `scale(${$('zoom').value / 100})`;
+};
+
+async function cargarManos() {
+  if (manos || cargando || !$('rastreo').checked) return;
+  cargando = true;
+  $('estado').textContent = 'Cargando rastreo de manos…';
+  try {
+    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const m = await import(base + '/vision_bundle.mjs');
+    const files = await m.FilesetResolver.forVisionTasks(base + '/wasm');
+    manos = await m.HandLandmarker.createFromOptions(files, {
+      baseOptions: { delegate: 'GPU', modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task' },
+      runningMode: 'VIDEO', numHands: 2 });
+    $('estado').textContent = 'Rastreo listo.';
+  } catch (e) {
+    $('estado').textContent = 'No cargó el rastreo: ' + e.message;
+  }
+  cargando = false;
+}
+$('rastreo').onchange = () => { vistas = []; if (stream) cargarManos(); };
+
+// Mano con volumen: cápsulas de tres tonos, de la más lejana a la más cercana
+function mano3d(p, w, h) {
+  const x = i => p[i].x * w, y = i => p[i].y * h;
+  const ancho = Math.hypot(x(9) - x(0), y(9) - y(0)) * .27;
+  const trazo = (puntos, grosor, color, luz) => {
+    g.strokeStyle = color;
+    g.lineWidth = grosor;
+    g.beginPath();
+    puntos.forEach(i => g.lineTo(x(i) - luz, y(i) - luz));
+    g.stroke();
+  };
+  const capas = (puntos, grosor) => {
+    trazo(puntos, grosor, '#8d9095', 0);
+    trazo(puntos, grosor * .8, '#c4c6ca', grosor * .07);
+    trazo(puntos, grosor * .4, '#e4e5e7', grosor * .15);
+  };
+  g.lineCap = g.lineJoin = 'round';
+  const palma = [0, 1, 5, 9, 13, 17, 0];
+  trazo(palma, ancho, '#a9acb1', 0);
+  g.fillStyle = '#c4c6ca';
+  g.beginPath();
+  palma.forEach(i => g.lineTo(x(i), y(i)));
+  g.fill();
+  const piezas = [];
+  for (const dedo of huesos.slice(0, 5))
+    for (let j = 1; j < dedo.length; j++) {
+      const i = dedo[j - 1], k = dedo[j];
+      if (i) piezas.push([i, k, ancho * (1.05 - j * .09)]);
+      else piezas.push([i, k, ancho]);
+    }
+  piezas.sort((m, n) => (p[n[0]].z + p[n[1]].z) - (p[m[0]].z + p[m[1]].z));
+  for (const [i, k, grosor] of piezas) capas([i, k], grosor);
+}
+
+// "modelo 3d - 1": hand.gltf, cada hueso sigue un tramo de la mano detectada
+let modelo1, cargando1 = false, zurdas = [];
+async function cargarModelo1() {
+  if (modelo1 || cargando1) return;
+  cargando1 = true;
+  $('estado').textContent = 'Cargando modelo 3d - 1…';
+  try {
+    const cdn = 'https://cdn.jsdelivr.net/npm/three@0.160.0';
+    const T = await import(cdn + '/+esm');
+    const { GLTFLoader } = await import(cdn + '/examples/jsm/loaders/GLTFLoader.js/+esm');
+    const archivo = await new GLTFLoader().loadAsync('hand.gltf');
+    const escena = new T.Scene(), raiz = archivo.scene;
+    let malla;
+    raiz.traverse(o => { if (o.isSkinnedMesh) malla = o; });
+    malla.frustumCulled = false;
+    malla.material.roughness = .6;
+    raiz.updateMatrixWorld(true);
+    raiz.matrixWorldAutoUpdate = false; // los huesos se colocan a mano
+    const luz = new T.DirectionalLight(0xffffff, 1.8);
+    luz.position.set(-1, 1, 2);
+    escena.add(raiz, new T.HemisphereLight(0xffffff, 0x444444, 2), luz);
+
+    const joints = archivo.parser.json.skins[0].joints;
+    const hueso = n => malla.skeleton.bones[joints.indexOf(n)];
+    const reposo = {}, P = {};
+    for (const n of joints) {
+      reposo[n] = hueso(n).matrixWorld.clone();
+      P[n] = new T.Vector3().setFromMatrixPosition(reposo[n]);
+    }
+    // [huesos, punto inicial, punto final, nodo inicial, nodo final, ¿pulgar?]
+    const tramos = [
+      [[6, 23], 0, 9, 6, 15],
+      [[5], 2, 3, 5, 4, true],
+      [[4, 3], 3, 4, 4, 3, true]
+    ];
+    [19, 15, 11, 7].forEach((n, d) => { // índice, medio, anular, meñique
+      const k = 5 + d * 4;
+      tramos.push([[n], k, k + 1, n, n + 1], [[n + 1], k + 1, k + 2, n + 1, n + 2], [[n + 2, n + 3], k + 2, k + 3, n + 2, n + 3]);
+    });
+
+    // Ejes de un tramo: a lo largo (x), hacia el índice (y) y grosor (z)
+    const ejes = (ini, fin, lat, normal, pulgar, signo) => {
+      const x = fin.clone().sub(ini).normalize();
+      const y = pulgar
+        ? normal.clone().cross(x).normalize().multiplyScalar(signo)
+        : lat.clone().addScaledVector(x, -lat.dot(x)).normalize();
+      return [x, y, x.clone().cross(y).multiplyScalar(signo)];
+    };
+    const palma = (muneca, medio, indice, menique, signo) => {
+      const lat = indice.clone().sub(menique).normalize();
+      return [lat, medio.clone().sub(muneca).cross(lat).normalize().multiplyScalar(signo)];
+    };
+    const [latR, normR] = palma(P[6], P[15], P[19], P[7], 1);
+    for (const t of tramos) {
+      const [, , , i, k, pulgar] = t;
+      t.base = new T.Matrix4().makeBasis(...ejes(P[i], P[k], latR, normR, pulgar, 1)).transpose();
+    }
+
+    const render = new T.WebGLRenderer({ alpha: true, antialias: true });
+    render.autoClear = false;
+    const camara = new T.OrthographicCamera(0, 1, 0, -1, 1, 20000);
+    camara.position.z = 10000;
+    const M = new T.Matrix4(), mover = new T.Matrix4();
+
+    modelo1 = (lista, izq, w, h) => {
+      render.setSize(Math.round(w), Math.round(h), false);
+      camara.right = w;
+      camara.bottom = -h;
+      camara.updateProjectionMatrix();
+      render.clear();
+      lista.forEach((lm, m) => {
+        const q = lm.map(v => new T.Vector3(v.x * w, -v.y * h, -v.z * w));
+        const signo = izq[m] ? -1 : 1; // -1 refleja el modelo para la mano izquierda
+        const [lat, normal] = palma(q[0], q[9], q[5], q[17], signo);
+        const escala = q[0].distanceTo(q[9]) / P[6].distanceTo(P[15]);
+        for (const t of tramos) {
+          const [nodos, ini, fin, i, k, pulgar] = t;
+          const [x, y, z] = ejes(q[ini], q[fin], lat, normal, pulgar, signo);
+          const largo = q[ini].distanceTo(q[fin]) / P[i].distanceTo(P[k]);
+          M.makeBasis(x.multiplyScalar(largo), y.multiplyScalar(escala), z.multiplyScalar(escala))
+            .multiply(t.base).setPosition(q[ini])
+            .multiply(mover.makeTranslation(-P[i].x, -P[i].y, -P[i].z));
+          for (const n of nodos) hueso(n).matrixWorld.multiplyMatrices(M, reposo[n]);
+        }
+        render.clearDepth();
+        render.render(escena, camara);
+      });
+      return render.domElement;
+    };
+    $('estado').textContent = 'modelo 3d - 1 listo.';
+  } catch (e) {
+    $('estado').textContent = 'No cargó modelo 3d - 1: ' + e.message;
+  }
+  cargando1 = false;
+}
+$('modelo').onchange = () => { if ($('modelo').value === 'gltf1') cargarModelo1(); };
+
+function dibujar(t) {
+  requestAnimationFrame(dibujar);
+  const W = innerWidth, H = innerHeight, mitad = W / 2;
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  if (manos && $('rastreo').checked && a.videoWidth && t - ultimo > 66) {
+    ultimo = t;
+    const r = manos.detectForVideo(a, t);
+    vistas = r.landmarks;
+    // MediaPipe supone imagen en espejo: con la cámara sin voltear, "Right" es la mano izquierda
+    zurdas = (r.handednesses || r.handedness || []).map(x => x[0]?.categoryName === 'Right');
+  }
+  g.clearRect(0, 0, W, H);
+  let gltf = null;
+  const s = Math.min(mitad / a.videoWidth, H / a.videoHeight) * $('zoom').value / 100;
+  const w = a.videoWidth * s, h = a.videoHeight * s;
+  if ($('modelo').value === 'gltf1' && modelo1 && $('rastreo').checked && vistas.length && a.videoWidth)
+    gltf = modelo1(vistas, zurdas, w, h);
+  for (let ojo = 0; ojo < 2 && w; ojo++) {
+    g.save();
+    g.beginPath();
+    g.rect(ojo * mitad, 0, mitad, H);
+    g.clip();
+    g.translate(ojo * mitad + (mitad - w) / 2, (H - h) / 2);
+    if (gltf) g.drawImage(gltf, 0, 0, w, h);
+    for (const p of vistas) {
+      if ($('modelo').value === 'capsulas') mano3d(p, w, h);
+      if ($('lineas').checked) {
+        g.strokeStyle = '#0f8';
+        g.lineWidth = 3;
+        for (const dedo of huesos) {
+          g.beginPath();
+          dedo.forEach(i => g.lineTo(p[i].x * w, p[i].y * h));
+          g.stroke();
+        }
+      }
+      if ($('puntos').checked) {
+        g.fillStyle = '#fff';
+        for (const q of p) { g.beginPath(); g.arc(q.x * w, q.y * h, 4, 0, 7); g.fill(); }
+      }
+    }
+    g.restore();
+  }
+  g.fillStyle = '#000';
+  g.fillRect(mitad - 2, 0, 4, H);
+}
+requestAnimationFrame(dibujar);
+</script>
+</body>
+</html>
